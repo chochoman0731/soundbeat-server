@@ -47,6 +47,18 @@ def obtener_ip_local():
         return "127.0.0.1"
 
 
+def _obtener_cookiefile():
+    rutas = (
+        "/etc/secrets/cookies.txt",
+        "cookies.txt",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies.txt"),
+    )
+    for ruta in rutas:
+        if os.path.isfile(ruta):
+            return ruta
+    return None
+
+
 def extraer_info_audio(video_id: str, forzar_refresco: bool = False):
     now = time.time()
     if not forzar_refresco:
@@ -63,7 +75,17 @@ def extraer_info_audio(video_id: str, forzar_refresco: bool = False):
         "noplaylist": True,
         "extract_flat": False,
         "geo_bypass": True,
+        "force_ipv4": True,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["tv", "android_vr", "web_safari"],
+            }
+        },
     }
+
+    cookie_file = _obtener_cookiefile()
+    if cookie_file:
+        ydl_opts["cookiefile"] = cookie_file
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(watch_url, download=False)
@@ -248,11 +270,19 @@ class SoundBeatHandler(BaseHTTPRequestHandler):
             "-f",
             "bestaudio[ext=m4a]/bestaudio/best",
             "--no-playlist",
+            "--force-ipv4",
+            "--extractor-args",
+            "youtube:player_client=tv,android_vr,web_safari",
             "--quiet",
             "-o",
             "-",
             watch_url,
         ]
+
+        cookie_file = _obtener_cookiefile()
+        if cookie_file:
+            cmd.insert(-1, "--cookies")
+            cmd.insert(-1, cookie_file)
 
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
