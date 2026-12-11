@@ -7,7 +7,6 @@ from flask import Flask, request, Response, jsonify
 
 app = Flask(__name__)
 
-# Caché en memoria para evitar re-extraer la misma canción en peticiones Range
 URL_CACHE = {}
 CACHE_TTL = 3600  # 1 hora
 WRITABLE_COOKIES_PATH = "/tmp/cookies.txt"
@@ -31,39 +30,65 @@ def obtener_ruta_cookies():
         return origen
 
 
-def extraer_info_stream(video_id):
-    ahora = time.time()
-    cached = URL_CACHE.get(video_id)
-    if cached and (ahora - cached["ts"]) < CACHE_TTL:
-        return cached
-
+def _intentar_extraccion(video_id, usar_cookies=True):
     youtube_url = f"https://www.youtube.com/watch?v={video_id}"
+    cookie_file = obtener_ruta_cookies() if usar_cookies else None
+
     ydl_opts = {
-        "format": "18/bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "format": "bestaudio[ext=m4a]/bestaudio/18/best[ext=mp4]/best",
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "geo_bypass": True,
     }
 
-    cookie_file = obtener_ruta_cookies()
     if cookie_file:
         ydl_opts["cookiefile"] = cookie_file
+        ydl_opts["extractor_args"] = {
+            "youtube": {
+                "player_client": ["tv", "web_safari", "mweb", "web"]
+            }
+        }
+    else:
+        ydl_opts["extractor_args"] = {
+            "youtube": {
+                "player_client": ["android_vr", "ios", "android"]
+            }
+        }
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(youtube_url, download=False)
         stream_url = info.get("url")
-        http_headers = info.get("http_headers", {})
+        if not stream_url and info.get("requested_formats"):
+            stream_url = info["requested_formats"][0].get("url")
+        if not stream_url and info.get("formats"):
+            for fmt in reversed(info["formats"]):
+                if fmt.get("url") and fmt.get("acodec") != "none":
+                    stream_url = fmt["url"]
+                    break
         if not stream_url:
-            raise RuntimeError("No se obtuvo URL de stream")
+            raise RuntimeError("No se obtuvo URL de audio válida")
 
-        data = {
+        return {
             "url": stream_url,
-            "headers": http_headers,
-            "ts": ahora,
+            "headers": info.get("http_headers", {}),
+            "ts": time.time(),
         }
-        URL_CACHE[video_id] = data
-        return data
+
+
+def extraer_info_stream(video_id):
+    ahora = time.time()
+    cached = URL_CACHE.get(video_id)
+    if cached and (ahora - cached["ts"]) < CACHE_TTL:
+        return cached
+
+    try:
+        data = _intentar_extraccion(video_id, usar_cookies=True)
+    except Exception:
+        data = _intentar_extraccion(video_id, usar_cookies=False)
+
+    URL_CACHE[video_id] = data
+    return data
 
 
 @app.route("/")
@@ -76,6 +101,8 @@ def health():
 
 @app.route("/stream")
 @app.route("/audio")
+@app.route("/api/stream")
+@app.route("/play")
 def stream_audio():
     video_id = (request.args.get("videoId") or request.args.get("id") or "").strip()
     if not video_id:
