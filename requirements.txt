@@ -1,4 +1,5 @@
 flask
-yt-dlp
+yt-dlp[default]
+deno
 requests
 gunicorn
