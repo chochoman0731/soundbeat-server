@@ -3,7 +3,7 @@
 SoundBeat Micro-Servidor de Audio (yt-dlp + HTTP Range Streaming)
 -----------------------------------------------------------------
 Requisitos:
-    pip install -U yt-dlp
+    pip install -U "yt-dlp[default]"
 
 Ejecución:
     python server.py
@@ -15,6 +15,8 @@ import urllib.request
 import urllib.error
 import subprocess
 import threading
+import platform
+import zipfile
 import shutil
 import socket
 import json
@@ -22,11 +24,15 @@ import time
 import sys
 import os
 
+# Asegurar que /tmp esté en PATH para detectar binarios como /tmp/deno
+if "/tmp" not in os.environ.get("PATH", ""):
+    os.environ["PATH"] = "/tmp:" + os.environ.get("PATH", "")
+
 try:
     import yt_dlp
 except ImportError:
     print("[ERROR] No tienes instalado 'yt-dlp'.")
-    print("Ejecuta en tu terminal:  pip install -U yt-dlp")
+    print("Ejecuta en tu terminal:  pip install -U \"yt-dlp[default]\"")
     sys.exit(1)
 
 HOST = "0.0.0.0"
@@ -35,6 +41,37 @@ CACHE_TTL_SECONDS = 90 * 60  # 90 minutos
 
 STREAM_CACHE = {}
 CACHE_LOCK = threading.Lock()
+DENO_LOCK = threading.Lock()
+
+
+def asegurar_js_runtime():
+    """Instala Deno en /tmp/deno si no hay runtime JS (necesario para yt-dlp en Render)."""
+    if shutil.which("deno") or shutil.which("node") or shutil.which("bun") or shutil.which("qjs"):
+        return shutil.which("deno") or shutil.which("node") or shutil.which("bun") or shutil.which("qjs")
+
+    if platform.system().lower() != "linux" or platform.machine().lower() not in ("x86_64", "amd64"):
+        return None
+
+    with DENO_LOCK:
+        deno_bin = "/tmp/deno"
+        if os.path.isfile(deno_bin) and os.access(deno_bin, os.X_OK):
+            return deno_bin
+
+        zip_path = "/tmp/deno.zip"
+        url = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip"
+        try:
+            print("[INFO] Descargando runtime JS (Deno) para yt-dlp...")
+            urllib.request.urlretrieve(url, zip_path)
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                zf.extract("deno", "/tmp")
+            os.chmod(deno_bin, 0o755)
+            if os.path.exists(zip_path):
+                os.remove(zip_path)
+            print("[INFO] Deno instalado correctamente en /tmp/deno")
+            return deno_bin
+        except Exception as e:
+            print(f"[WARN] No se pudo instalar Deno automáticamente: {e}")
+            return None
 
 
 def obtener_ip_local():
@@ -48,11 +85,11 @@ def obtener_ip_local():
         return "127.0.0.1"
 
 
-def _obtener_cookiefile():
+def _obtener_cookiefile(forzar_copia: bool = False):
     secret_path = "/etc/secrets/cookies.txt"
     tmp_path = "/tmp/cookies.txt"
     if os.path.isfile(secret_path):
-        if not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) == 0:
+        if forzar_copia or not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) == 0:
             shutil.copyfile(secret_path, tmp_path)
         return tmp_path
 
@@ -66,6 +103,49 @@ def _obtener_cookiefile():
     return None
 
 
+class _YtdlpLogger:
+    def __init__(self):
+        self.messages = []
+
+    def debug(self, msg):
+        pass
+
+    def warning(self, msg):
+        self.messages.append(f"WARN: {msg}")
+
+    def error(self, msg):
+        self.messages.append(f"ERROR: {msg}")
+
+
+def _construir_intentos_ydl(cookie_file):
+    base = {
+        "format": "bestaudio[ext=m4a]/bestaudio[acodec*=mp4a]/bestaudio/best/18",
+        "quiet": True,
+        "no_warnings": False,
+        "noplaylist": True,
+        "extract_flat": False,
+        "geo_bypass": True,
+        "force_ipv4": True,
+    }
+
+    intentos = []
+    if cookie_file:
+        opt1 = dict(base)
+        opt1["cookiefile"] = cookie_file
+        intentos.append(("cookies_default", opt1))
+
+        opt2 = dict(base)
+        opt2["cookiefile"] = cookie_file
+        opt2["extractor_args"] = {"youtube": {"player_client": ["web", "mweb", "tv"]}}
+        intentos.append(("cookies_web_tv", opt2))
+
+    opt3 = dict(base)
+    opt3["extractor_args"] = {"youtube": {"player_client": ["tv", "android_vr", "ios"]}}
+    intentos.append(("sin_cookies_tv_vr", opt3))
+
+    return intentos
+
+
 def extraer_info_audio(video_id: str, forzar_refresco: bool = False):
     now = time.time()
     if not forzar_refresco:
@@ -74,61 +154,64 @@ def extraer_info_audio(video_id: str, forzar_refresco: bool = False):
             if cached and (now - cached["ts"]) < CACHE_TTL_SECONDS:
                 return cached
 
+    asegurar_js_runtime()
     watch_url = f"https://www.youtube.com/watch?v={video_id}"
     cookie_file = _obtener_cookiefile()
 
-    ydl_opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio[acodec*=mp4a]/bestaudio/best*",
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "extract_flat": False,
-        "geo_bypass": True,
-        "force_ipv4": True,
-    }
+    ultimo_error = None
+    logs_acumulados = []
 
-    if cookie_file:
-        ydl_opts["cookiefile"] = cookie_file
-    else:
-        ydl_opts["extractor_args"] = {
-            "youtube": {
-                "player_client": ["tv", "android_vr", "web_safari"],
-            }
-        }
+    for nombre_perfil, ydl_opts in _construir_intentos_ydl(cookie_file):
+        logger = _YtdlpLogger()
+        opts = dict(ydl_opts)
+        opts["logger"] = logger
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(watch_url, download=False)
+                if not info:
+                    continue
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(watch_url, download=False)
-        if not info:
-            return None
+                stream_url = info.get("url")
+                if not stream_url and info.get("requested_formats"):
+                    stream_url = info["requested_formats"][0].get("url")
 
-        stream_url = info.get("url")
-        if not stream_url and info.get("requested_formats"):
-            stream_url = info["requested_formats"][0].get("url")
+                if not stream_url:
+                    continue
 
-        ext = info.get("ext", "m4a")
-        protocol = info.get("protocol", "https")
-        if ext in ("m4a", "mp4"):
-            mime = "audio/mp4"
-        elif ext == "webm":
-            mime = "audio/webm"
-        else:
-            mime = "audio/mpeg"
+                ext = info.get("ext", "m4a")
+                protocol = info.get("protocol", "https")
+                if ext in ("m4a", "mp4"):
+                    mime = "audio/mp4"
+                elif ext == "webm":
+                    mime = "audio/webm"
+                else:
+                    mime = "audio/mpeg"
 
-        data = {
-            "video_id": video_id,
-            "title": info.get("title", video_id),
-            "url": stream_url,
-            "headers": info.get("http_headers") or {},
-            "mime": mime,
-            "ext": ext,
-            "protocol": protocol,
-            "filesize": info.get("filesize") or info.get("filesize_approx"),
-            "ts": now,
-        }
+                data = {
+                    "video_id": video_id,
+                    "title": info.get("title", video_id),
+                    "url": stream_url,
+                    "headers": info.get("http_headers") or {},
+                    "mime": mime,
+                    "ext": ext,
+                    "protocol": protocol,
+                    "filesize": info.get("filesize") or info.get("filesize_approx"),
+                    "profile": nombre_perfil,
+                    "ts": now,
+                }
 
-        with CACHE_LOCK:
-            STREAM_CACHE[video_id] = data
-        return data
+                with CACHE_LOCK:
+                    STREAM_CACHE[video_id] = data
+                return data
+        except Exception as e:
+            ultimo_error = str(e)
+            logs_acumulados.extend(logger.messages[-3:])
+            print(f"[WARN] Perfil '{nombre_perfil}' falló para {video_id}: {e}")
+
+    detalle = f"{ultimo_error}"
+    if logs_acumulados:
+        detalle += " | " + " ; ".join(logs_acumulados[-4:])
+    raise RuntimeError(detalle or "No se pudo extraer audio con ningún perfil")
 
 
 class SoundBeatHandler(BaseHTTPRequestHandler):
@@ -162,6 +245,8 @@ class SoundBeatHandler(BaseHTTPRequestHandler):
                 "status": "ok",
                 "service": "SoundBeat Audio Server",
                 "yt_dlp_version": yt_dlp.version.__version__,
+                "cookie_loaded": bool(_obtener_cookiefile()),
+                "js_runtime": shutil.which("deno") or shutil.which("node") or "none",
             })
             return
 
@@ -279,7 +364,7 @@ class SoundBeatHandler(BaseHTTPRequestHandler):
             "-m",
             "yt_dlp",
             "-f",
-            "bestaudio[ext=m4a]/bestaudio/best*",
+            "bestaudio[ext=m4a]/bestaudio/best/18",
             "--no-playlist",
             "--force-ipv4",
             "--quiet",
@@ -293,7 +378,7 @@ class SoundBeatHandler(BaseHTTPRequestHandler):
             cmd.insert(-1, cookie_file)
         else:
             cmd.insert(-1, "--extractor-args")
-            cmd.insert(-1, "youtube:player_client=tv,android_vr,web_safari")
+            cmd.insert(-1, "youtube:player_client=tv,android_vr,ios")
 
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
@@ -313,6 +398,8 @@ class SoundBeatHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    _obtener_cookiefile(forzar_copia=True)
+    threading.Thread(target=asegurar_js_runtime, daemon=True).start()
     ip_lan = obtener_ip_local()
     server = ThreadingHTTPServer((HOST, PORT), SoundBeatHandler)
     print("=" * 64)
