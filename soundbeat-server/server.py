@@ -1,4 +1,5 @@
 import os
+import shutil
 import time
 import requests
 import yt_dlp
@@ -9,13 +10,26 @@ app = Flask(__name__)
 # Caché en memoria para evitar re-extraer la misma canción en peticiones Range
 URL_CACHE = {}
 CACHE_TTL = 3600  # 1 hora
+WRITABLE_COOKIES_PATH = "/tmp/cookies.txt"
+
 
 def obtener_ruta_cookies():
+    origen = None
     if os.path.exists("/etc/secrets/cookies.txt"):
-        return "/etc/secrets/cookies.txt"
-    if os.path.exists("cookies.txt"):
-        return "cookies.txt"
-    return None
+        origen = "/etc/secrets/cookies.txt"
+    elif os.path.exists("cookies.txt"):
+        origen = "cookies.txt"
+
+    if not origen:
+        return None
+
+    try:
+        if not os.path.exists(WRITABLE_COOKIES_PATH):
+            shutil.copyfile(origen, WRITABLE_COOKIES_PATH)
+        return WRITABLE_COOKIES_PATH
+    except Exception:
+        return origen
+
 
 def extraer_info_stream(video_id):
     ahora = time.time()
@@ -51,12 +65,14 @@ def extraer_info_stream(video_id):
         URL_CACHE[video_id] = data
         return data
 
+
 @app.route("/")
 def health():
     return jsonify({
         "status": "ok",
         "cookies_activas": obtener_ruta_cookies() is not None
     })
+
 
 @app.route("/stream")
 @app.route("/audio")
@@ -71,10 +87,10 @@ def stream_audio():
         URL_CACHE.pop(video_id, None)
         return jsonify({"error": str(e)}), 502
 
-    upstream_headers = {
-        "User-Agent": info["headers"].get("User-Agent", "Mozilla/5.0"),
-        "Accept": "*/*",
-    }
+    upstream_headers = dict(info.get("headers") or {})
+    upstream_headers.setdefault("User-Agent", "Mozilla/5.0")
+    upstream_headers["Accept"] = "*/*"
+
     range_header = request.headers.get("Range")
     if range_header:
         upstream_headers["Range"] = range_header
@@ -82,8 +98,14 @@ def stream_audio():
     try:
         r = requests.get(info["url"], headers=upstream_headers, stream=True, timeout=20)
         if r.status_code in (403, 410):
+            r.close()
             URL_CACHE.pop(video_id, None)
             info = extraer_info_stream(video_id)
+            upstream_headers = dict(info.get("headers") or {})
+            upstream_headers.setdefault("User-Agent", "Mozilla/5.0")
+            upstream_headers["Accept"] = "*/*"
+            if range_header:
+                upstream_headers["Range"] = range_header
             r = requests.get(info["url"], headers=upstream_headers, stream=True, timeout=20)
 
         resp_headers = {
@@ -96,13 +118,17 @@ def stream_audio():
             resp_headers["Content-Range"] = r.headers["Content-Range"]
 
         def generar():
-            for chunk in r.iter_content(chunk_size=65536):
-                if chunk:
-                    yield chunk
+            try:
+                for chunk in r.iter_content(chunk_size=65536):
+                    if chunk:
+                        yield chunk
+            finally:
+                r.close()
 
         return Response(generar(), status=r.status_code, headers=resp_headers)
     except Exception as e:
         return jsonify({"error": f"Fallo retransmitiendo audio: {e}"}), 502
+
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
