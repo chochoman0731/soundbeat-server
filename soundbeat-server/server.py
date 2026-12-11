@@ -43,19 +43,22 @@ def _intentar_extraccion(video_id, usar_cookies=True):
         "no_warnings": True,
         "noplaylist": True,
         "geo_bypass": True,
+        "socket_timeout": 10,
+        "retries": 1,
+        "extractor_retries": 1,
     }
 
     if cookie_file:
         ydl_opts["cookiefile"] = cookie_file
         ydl_opts["extractor_args"] = {
             "youtube": {
-                "player_client": ["tv", "web_safari", "mweb", "web"]
+                "player_client": ["tv", "mweb"]
             }
         }
     else:
         ydl_opts["extractor_args"] = {
             "youtube": {
-                "player_client": ["android_vr", "ios", "android"]
+                "player_client": ["android_vr", "ios"]
             }
         }
 
@@ -89,7 +92,6 @@ def extraer_info_stream(video_id, forzar_refresco=False):
         if cached and (ahora - cached["ts"]) < CACHE_TTL:
             return cached
 
-    # Evita que múltiples peticiones paralelas consuman más de 512 MB RAM en Render
     with EXTRACT_LOCK:
         ahora = time.time()
         if not forzar_refresco:
@@ -112,7 +114,8 @@ def extraer_info_stream(video_id, forzar_refresco=False):
 def health():
     return jsonify({
         "status": "ok",
-        "cookies_activas": obtener_ruta_cookies() is not None
+        "cookies_activas": obtener_ruta_cookies() is not None,
+        "en_cache": len(URL_CACHE)
     })
 
 
@@ -195,4 +198,4 @@ def stream_audio():
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=port, threaded=True)
