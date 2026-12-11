@@ -75,24 +75,26 @@ def extraer_info_audio(video_id: str, forzar_refresco: bool = False):
                 return cached
 
     watch_url = f"https://www.youtube.com/watch?v={video_id}"
+    cookie_file = _obtener_cookiefile()
+
     ydl_opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio[acodec*=mp4a]/bestaudio/best",
+        "format": "bestaudio[ext=m4a]/bestaudio[acodec*=mp4a]/bestaudio/best*",
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "extract_flat": False,
         "geo_bypass": True,
         "force_ipv4": True,
-        "extractor_args": {
+    }
+
+    if cookie_file:
+        ydl_opts["cookiefile"] = cookie_file
+    else:
+        ydl_opts["extractor_args"] = {
             "youtube": {
                 "player_client": ["tv", "android_vr", "web_safari"],
             }
-        },
-    }
-
-    cookie_file = _obtener_cookiefile()
-    if cookie_file:
-        ydl_opts["cookiefile"] = cookie_file
+        }
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(watch_url, download=False)
@@ -270,26 +272,28 @@ class SoundBeatHandler(BaseHTTPRequestHandler):
             return
 
         watch_url = f"https://www.youtube.com/watch?v={video_id}"
+        cookie_file = _obtener_cookiefile()
+
         cmd = [
             sys.executable,
             "-m",
             "yt_dlp",
             "-f",
-            "bestaudio[ext=m4a]/bestaudio/best",
+            "bestaudio[ext=m4a]/bestaudio/best*",
             "--no-playlist",
             "--force-ipv4",
-            "--extractor-args",
-            "youtube:player_client=tv,android_vr,web_safari",
             "--quiet",
             "-o",
             "-",
             watch_url,
         ]
 
-        cookie_file = _obtener_cookiefile()
         if cookie_file:
             cmd.insert(-1, "--cookies")
             cmd.insert(-1, cookie_file)
+        else:
+            cmd.insert(-1, "--extractor-args")
+            cmd.insert(-1, "youtube:player_client=tv,android_vr,web_safari")
 
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
