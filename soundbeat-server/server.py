@@ -15,6 +15,7 @@ import urllib.request
 import urllib.error
 import subprocess
 import threading
+import shutil
 import socket
 import json
 import time
@@ -48,8 +49,14 @@ def obtener_ip_local():
 
 
 def _obtener_cookiefile():
+    secret_path = "/etc/secrets/cookies.txt"
+    tmp_path = "/tmp/cookies.txt"
+    if os.path.isfile(secret_path):
+        if not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) == 0:
+            shutil.copyfile(secret_path, tmp_path)
+        return tmp_path
+
     rutas = (
-        "/etc/secrets/cookies.txt",
         "cookies.txt",
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies.txt"),
     )
