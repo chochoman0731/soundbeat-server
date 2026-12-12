@@ -5,7 +5,7 @@ import threading
 import time
 import requests
 import yt_dlp
-from flask import Flask, request, Response, jsonify
+from flask import Flask, request, Response, jsonify, redirect
 
 app = Flask(__name__)
 
@@ -34,29 +34,28 @@ def obtener_ruta_cookies():
         return origen
 
 
-def _es_url_directa_valida(fmt):
-    if not fmt:
-        return False
-    url = (fmt.get("url") or "").strip()
-    if not url.startswith("http"):
-        return False
-    proto = (fmt.get("protocol") or "").lower()
-    if "m3u8" in proto or "dash" in proto:
-        return False
-    lower_url = url.lower()
-    if ".m3u8" in lower_url or "manifest.googlevideo.com" in lower_url:
-        return False
-    return True
+def _es_hls(fmt_o_url):
+    if isinstance(fmt_o_url, dict):
+        url = (fmt_o_url.get("url") or "").lower()
+        proto = (fmt_o_url.get("protocol") or "").lower()
+        return "m3u8" in proto or ".m3u8" in url or "manifest.googlevideo.com" in url
+    url = (fmt_o_url or "").lower()
+    return ".m3u8" in url or "manifest.googlevideo.com" in url
 
 
-def _seleccionar_mejor_formato_directo(info):
+def _seleccionar_mejor_formato(info):
     formatos = info.get("formats") or []
-    mejor_url = None
-    mejor_headers = info.get("http_headers") or {}
-    mejor_puntaje = -1
+    mejor_directa = None
+    headers_directa = info.get("http_headers") or {}
+    puntaje_directo = -1
+
+    mejor_hls = None
+    headers_hls = info.get("http_headers") or {}
+    puntaje_hls = -1
 
     for fmt in formatos:
-        if not _es_url_directa_valida(fmt):
+        url = (fmt.get("url") or "").strip()
+        if not url.startswith("http"):
             continue
 
         acodec = (fmt.get("acodec") or "none").lower()
@@ -67,42 +66,55 @@ def _seleccionar_mejor_formato_directo(info):
         ext = (fmt.get("ext") or "").lower()
         format_id = str(fmt.get("format_id") or "")
         abr = fmt.get("abr") or fmt.get("tbr") or 0
+        try:
+            abr_int = min(int(float(abr)), 320)
+        except Exception:
+            abr_int = 0
 
-        puntaje = -1
-        # Prioridad 1: itag 140 (M4A AAC directo) o itag 18 (MP4 progresivo universal)
+        puntaje = 500 + abr_int
         if format_id == "140":
-            puntaje = 2000
+            puntaje = 2500
         elif format_id == "18":
-            puntaje = 1900
+            puntaje = 2300
         elif vcodec == "none" and ext == "m4a":
-            puntaje = 1700 + min(int(abr), 256)
-        elif vcodec != "none" and ext == "mp4":
-            puntaje = 1500 + min(int(abr), 256)
+            puntaje = 2000 + abr_int
         elif vcodec == "none":
-            puntaje = 1200 + min(int(abr), 256)
+            puntaje = 1700 + abr_int
+        elif ext == "mp4":
+            puntaje = 1500 + abr_int
+
+        if _es_hls(fmt):
+            if puntaje > puntaje_hls:
+                puntaje_hls = puntaje
+                mejor_hls = url
+                if fmt.get("http_headers"):
+                    headers_hls = fmt.get("http_headers")
         else:
-            puntaje = 900 + min(int(abr), 256)
+            if puntaje > puntaje_directo:
+                puntaje_directo = puntaje
+                mejor_directa = url
+                if fmt.get("http_headers"):
+                    headers_directa = fmt.get("http_headers")
 
-        if puntaje > mejor_puntaje:
-            mejor_puntaje = puntaje
-            mejor_url = fmt.get("url")
-            if fmt.get("http_headers"):
-                mejor_headers = fmt.get("http_headers")
+    if mejor_directa:
+        return mejor_directa, headers_directa, False
 
-    if not mejor_url:
-        directa = (info.get("url") or "").strip()
-        if directa.startswith("http") and ".m3u8" not in directa.lower() and "manifest.googlevideo.com" not in directa.lower():
-            mejor_url = directa
+    directa_top = (info.get("url") or "").strip()
+    if directa_top.startswith("http"):
+        return directa_top, (info.get("http_headers") or {}), _es_hls(directa_top)
 
-    return mejor_url, mejor_headers
+    if mejor_hls:
+        return mejor_hls, headers_hls, True
+
+    return None, {}, False
 
 
-def _intentar_extraccion(video_id, usar_cookies=True):
+def _intentar_extraccion(video_id, usar_cookies=True, clientes=None):
     youtube_url = f"https://www.youtube.com/watch?v={video_id}"
     cookie_file = obtener_ruta_cookies() if usar_cookies else None
 
     ydl_opts = {
-        "format": "140/18/bestaudio[ext=m4a][protocol^=http]/best[ext=mp4][protocol^=http]/best[protocol^=http]",
+        "format": "140/bestaudio[ext=m4a]/bestaudio/18/best",
         "cachedir": YTDLP_CACHE_DIR,
         "check_formats": False,
         "quiet": True,
@@ -116,28 +128,25 @@ def _intentar_extraccion(video_id, usar_cookies=True):
 
     if cookie_file:
         ydl_opts["cookiefile"] = cookie_file
+
+    if clientes:
         ydl_opts["extractor_args"] = {
             "youtube": {
-                "player_client": ["tv", "mweb"]
-            }
-        }
-    else:
-        ydl_opts["extractor_args"] = {
-            "youtube": {
-                "player_client": ["android_vr", "tv", "ios"]
+                "player_client": clientes
             }
         }
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(youtube_url, download=False)
-            stream_url, headers = _seleccionar_mejor_formato_directo(info)
+            stream_url, headers, is_hls = _seleccionar_mejor_formato(info)
             if not stream_url:
-                raise RuntimeError("No se obtuvo URL directa sin HLS/DASH")
+                raise RuntimeError("No se obtuvo URL de audio válida")
 
             return {
                 "url": stream_url,
                 "headers": headers,
+                "is_hls": is_hls,
                 "ts": time.time(),
             }
     finally:
@@ -159,24 +168,46 @@ def extraer_info_stream(video_id, forzar_refresco=False):
                 return cached
 
         errores = []
-        if obtener_ruta_cookies() is not None:
+        hay_cookies = obtener_ruta_cookies() is not None
+
+        if hay_cookies:
+            # Intento 1: cookies con web_safari / web / tv / mweb
             try:
-                data = _intentar_extraccion(video_id, usar_cookies=True)
+                data = _intentar_extraccion(
+                    video_id,
+                    usar_cookies=True,
+                    clientes=["web_safari", "web", "tv", "mweb"]
+                )
                 if len(URL_CACHE) > 80:
                     URL_CACHE.clear()
                 URL_CACHE[video_id] = data
                 return data
             except Exception as e1:
-                errores.append(f"cookies: {e1}")
+                errores.append(f"cookies_web: {e1}")
 
+            # Intento 2: cookies dejando que yt-dlp elija su cliente nativo por defecto
+            try:
+                data = _intentar_extraccion(video_id, usar_cookies=True, clientes=None)
+                if len(URL_CACHE) > 80:
+                    URL_CACHE.clear()
+                URL_CACHE[video_id] = data
+                return data
+            except Exception as e2:
+                errores.append(f"cookies_default: {e2}")
+
+        # Intento 3: sin cookies con clientes móviles
         try:
-            data = _intentar_extraccion(video_id, usar_cookies=False)
+            data = _intentar_extraccion(
+                video_id,
+                usar_cookies=False,
+                clientes=["android_vr", "ios", "tv"]
+            )
             if len(URL_CACHE) > 80:
                 URL_CACHE.clear()
             URL_CACHE[video_id] = data
             return data
-        except Exception as e2:
-            errores.append(f"sin_cookies: {e2}")
+        except Exception as e3:
+            errores.append(f"sin_cookies: {e3}")
             raise RuntimeError(" | ".join(errores))
 
 
@@ -196,8 +227,12 @@ def prepare_audio():
         return jsonify({"error": "Falta videoId"}), 400
 
     try:
-        extraer_info_stream(video_id)
-        return jsonify({"status": "ready", "videoId": video_id})
+        info = extraer_info_stream(video_id)
+        return jsonify({
+            "status": "ready",
+            "videoId": video_id,
+            "hls": bool(info.get("is_hls"))
+        })
     except Exception as e:
         URL_CACHE.pop(video_id, None)
         return jsonify({"error": str(e)}), 502
@@ -218,6 +253,9 @@ def stream_audio():
         URL_CACHE.pop(video_id, None)
         return jsonify({"error": str(e)}), 502
 
+    if info.get("is_hls"):
+        return redirect(info["url"], code=302)
+
     if request.method == "HEAD":
         return Response(status=200, headers={
             "Content-Type": "audio/mp4",
@@ -237,6 +275,8 @@ def stream_audio():
         if r.status_code in (403, 410):
             r.close()
             info = extraer_info_stream(video_id, forzar_refresco=True)
+            if info.get("is_hls"):
+                return redirect(info["url"], code=302)
             upstream_headers = dict(info.get("headers") or {})
             upstream_headers.setdefault("User-Agent", "Mozilla/5.0")
             upstream_headers["Accept"] = "*/*"
