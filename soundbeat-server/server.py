@@ -10,10 +10,14 @@ from flask import Flask, request, Response, jsonify, redirect
 app = Flask(__name__)
 
 URL_CACHE = {}
-CACHE_TTL = 3600  # 1 hora
+CACHE_TTL = 7200  # 2 horas (las URLs de googlevideo duran ~6 horas)
+MAX_CACHE_ITEMS = 120
 WRITABLE_COOKIES_PATH = "/tmp/cookies.txt"
 YTDLP_CACHE_DIR = "/tmp/yt-dlp-cache"
-EXTRACT_LOCK = threading.Lock()
+
+STATE_LOCK = threading.Lock()
+EXTRACT_SEMAPHORE = threading.Semaphore(2)  # Máx. 2 extracciones simultáneas sin agotar RAM
+IN_FLIGHT = {}  # video_id -> threading.Event
 
 
 def obtener_ruta_cookies():
@@ -121,9 +125,9 @@ def _intentar_extraccion(video_id, usar_cookies=True, clientes=None):
         "no_warnings": True,
         "noplaylist": True,
         "geo_bypass": True,
-        "socket_timeout": 25,
-        "retries": 2,
-        "extractor_retries": 2,
+        "socket_timeout": 15,
+        "retries": 1,
+        "extractor_retries": 1,
     }
 
     if cookie_file:
@@ -153,70 +157,104 @@ def _intentar_extraccion(video_id, usar_cookies=True, clientes=None):
         gc.collect()
 
 
+def _guardar_en_cache(video_id, data):
+    if len(URL_CACHE) >= MAX_CACHE_ITEMS:
+        mas_antiguos = sorted(URL_CACHE.items(), key=lambda kv: kv[1]["ts"])[:25]
+        for k, _ in mas_antiguos:
+            URL_CACHE.pop(k, None)
+    URL_CACHE[video_id] = data
+
+
+def _ejecutar_estrategias_extraccion(video_id):
+    errores = []
+    hay_cookies = obtener_ruta_cookies() is not None
+
+    if hay_cookies:
+        # Intento 1: clientes rápidos con cookies (evita ejecución JS pesada en CPU gratuita)
+        try:
+            return _intentar_extraccion(
+                video_id,
+                usar_cookies=True,
+                clientes=["tv", "web_safari"]
+            )
+        except Exception as e1:
+            errores.append(f"cookies_tv_safari: {e1}")
+
+    # Intento 2: clientes móviles sin cookies (directos y rápidos)
+    try:
+        return _intentar_extraccion(
+            video_id,
+            usar_cookies=False,
+            clientes=["android_vr", "ios"]
+        )
+    except Exception as e2:
+        errores.append(f"sin_cookies_movil: {e2}")
+
+    # Intento 3: respaldo web con cookies si los dos anteriores fallaron
+    if hay_cookies:
+        try:
+            return _intentar_extraccion(
+                video_id,
+                usar_cookies=True,
+                clientes=["mweb", "web"]
+            )
+        except Exception as e3:
+            errores.append(f"cookies_web: {e3}")
+
+    raise RuntimeError(" | ".join(errores))
+
+
 def extraer_info_stream(video_id, forzar_refresco=False):
     ahora = time.time()
     if not forzar_refresco:
-        cached = URL_CACHE.get(video_id)
-        if cached and (ahora - cached["ts"]) < CACHE_TTL:
-            return cached
+        with STATE_LOCK:
+            cached = URL_CACHE.get(video_id)
+            if cached and (ahora - cached["ts"]) < CACHE_TTL:
+                return cached
 
-    with EXTRACT_LOCK:
+    soy_extractor = False
+    with STATE_LOCK:
         ahora = time.time()
         if not forzar_refresco:
             cached = URL_CACHE.get(video_id)
             if cached and (ahora - cached["ts"]) < CACHE_TTL:
                 return cached
 
-        errores = []
-        hay_cookies = obtener_ruta_cookies() is not None
+        evento = IN_FLIGHT.get(video_id)
+        if evento is None:
+            evento = threading.Event()
+            IN_FLIGHT[video_id] = evento
+            soy_extractor = True
 
-        if hay_cookies:
-            # Intento 1: cookies con web_safari / web / tv / mweb
-            try:
-                data = _intentar_extraccion(
-                    video_id,
-                    usar_cookies=True,
-                    clientes=["web_safari", "web", "tv", "mweb"]
-                )
-                if len(URL_CACHE) > 80:
-                    URL_CACHE.clear()
-                URL_CACHE[video_id] = data
-                return data
-            except Exception as e1:
-                errores.append(f"cookies_web: {e1}")
+    if not soy_extractor:
+        evento.wait(timeout=45)
+        with STATE_LOCK:
+            cached = URL_CACHE.get(video_id)
+            if cached:
+                return cached
+        raise RuntimeError("La extracción concurrente no devolvió resultado")
 
-            # Intento 2: cookies dejando que yt-dlp elija su cliente nativo por defecto
-            try:
-                data = _intentar_extraccion(video_id, usar_cookies=True, clientes=None)
-                if len(URL_CACHE) > 80:
-                    URL_CACHE.clear()
-                URL_CACHE[video_id] = data
-                return data
-            except Exception as e2:
-                errores.append(f"cookies_default: {e2}")
-
-        # Intento 3: sin cookies con clientes móviles
-        try:
-            data = _intentar_extraccion(
-                video_id,
-                usar_cookies=False,
-                clientes=["android_vr", "ios", "tv"]
-            )
-            if len(URL_CACHE) > 80:
-                URL_CACHE.clear()
-            URL_CACHE[video_id] = data
+    try:
+        with EXTRACT_SEMAPHORE:
+            data = _ejecutar_estrategias_extraccion(video_id)
+            with STATE_LOCK:
+                _guardar_en_cache(video_id, data)
             return data
-        except Exception as e3:
-            errores.append(f"sin_cookies: {e3}")
-            raise RuntimeError(" | ".join(errores))
+    finally:
+        with STATE_LOCK:
+            ev = IN_FLIGHT.pop(video_id, None)
+            if ev:
+                ev.set()
 
 
 @app.route("/")
 def health():
+    with STATE_LOCK:
+        total_cache = len(URL_CACHE)
     return jsonify({
         "status": "ok",
         "cookies_activas": obtener_ruta_cookies() is not None,
-        "en_cache": len(URL_CACHE)
+        "en_cache": total_cache
     })
 
 
@@ -234,7 +272,8 @@ def prepare_audio():
             "hls": bool(info.get("is_hls"))
         })
     except Exception as e:
-        URL_CACHE.pop(video_id, None)
+        with STATE_LOCK:
+            URL_CACHE.pop(video_id, None)
         return jsonify({"error": str(e)}), 502
 
 
@@ -250,7 +289,8 @@ def stream_audio():
     try:
         info = extraer_info_stream(video_id)
     except Exception as e:
-        URL_CACHE.pop(video_id, None)
+        with STATE_LOCK:
+            URL_CACHE.pop(video_id, None)
         return jsonify({"error": str(e)}), 502
 
     if info.get("is_hls"):
