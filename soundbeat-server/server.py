@@ -75,17 +75,24 @@ def _seleccionar_mejor_formato(info):
         except Exception:
             abr_int = 0
 
-        puntaje = 500 + abr_int
-        if format_id == "140":
-            puntaje = 2500
-        elif format_id == "18":
-            puntaje = 2300
-        elif vcodec == "none" and ext == "m4a":
-            puntaje = 2000 + abr_int
-        elif vcodec == "none":
-            puntaje = 1700 + abr_int
-        elif ext == "mp4":
-            puntaje = 1500 + abr_int
+        # Prioridad máxima a SOLO AUDIO (vcodec == "none") para evitar descargar video 640x360
+        if vcodec == "none":
+            if format_id == "140":
+                puntaje = 3000
+            elif ext == "m4a":
+                puntaje = 2700 + abr_int
+            elif format_id in ("251", "250", "249") or ext == "webm":
+                puntaje = 2500 + abr_int
+            else:
+                puntaje = 2300 + abr_int
+        else:
+            # Formatos con video (como itag 18) quedan solo como último respaldo
+            if format_id == "18":
+                puntaje = 900
+            elif ext == "mp4":
+                puntaje = 700 + abr_int
+            else:
+                puntaje = 500 + abr_int
 
         if _es_hls(fmt):
             if puntaje > puntaje_hls:
@@ -118,13 +125,14 @@ def _intentar_extraccion(video_id, usar_cookies=True, clientes=None):
     cookie_file = obtener_ruta_cookies() if usar_cookies else None
 
     ydl_opts = {
-        "format": "140/bestaudio[ext=m4a]/bestaudio/18/best",
+        "format": "bestaudio[ext=m4a]/bestaudio/18/best",
         "cachedir": YTDLP_CACHE_DIR,
         "check_formats": False,
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "geo_bypass": True,
+        "youtube_include_dash_manifest": False,
         "socket_timeout": 15,
         "retries": 1,
         "extractor_retries": 1,
