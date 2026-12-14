@@ -75,7 +75,7 @@ def _seleccionar_mejor_formato(info):
         except Exception:
             abr_int = 0
 
-        # Prioridad máxima a SOLO AUDIO (vcodec == "none") para evitar descargar video 640x360
+        # Prioridad máxima a SOLO AUDIO (vcodec == "none") para no descargar video 640x360
         if vcodec == "none":
             if format_id == "140":
                 puntaje = 3000
