@@ -1,23 +1,53 @@
 import gc
+import logging
 import os
+import re
 import shutil
 import threading
 import time
+
 import requests
 import yt_dlp
-from flask import Flask, request, Response, jsonify, redirect
+from flask import Flask, Response, jsonify, redirect, request
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+)
+logger = logging.getLogger("soundbeat")
 
 app = Flask(__name__)
 
 URL_CACHE = {}
-CACHE_TTL = 7200  # 2 horas (las URLs de googlevideo duran ~6 horas)
+CACHE_TTL = 7200  # 2 horas
 MAX_CACHE_ITEMS = 120
 WRITABLE_COOKIES_PATH = "/tmp/cookies.txt"
 YTDLP_CACHE_DIR = "/tmp/yt-dlp-cache"
+VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
 STATE_LOCK = threading.Lock()
-EXTRACT_SEMAPHORE = threading.Semaphore(2)  # Máx. 2 extracciones simultáneas sin agotar RAM
-IN_FLIGHT = {}  # video_id -> threading.Event
+EXTRACT_SEMAPHORE = threading.Semaphore(1)  # 1 extracción a la vez para proteger 512 MB RAM
+IN_FLIGHT = {}  # video_id -> _Vuelo
+_THREAD_LOCAL = threading.local()
+
+
+class VideoNoDisponibleError(RuntimeError):
+    pass
+
+
+class _Vuelo:
+    def __init__(self):
+        self.event = threading.Event()
+        self.data = None
+        self.error = None
+
+
+def _obtener_sesion_http():
+    sess = getattr(_THREAD_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        _THREAD_LOCAL.session = sess
+    return sess
 
 
 def obtener_ruta_cookies():
@@ -31,11 +61,35 @@ def obtener_ruta_cookies():
         return None
 
     try:
-        if not os.path.exists(WRITABLE_COOKIES_PATH):
+        copiar = not os.path.exists(WRITABLE_COOKIES_PATH)
+        if not copiar and os.path.getmtime(origen) > os.path.getmtime(WRITABLE_COOKIES_PATH):
+            copiar = True
+        if copiar:
             shutil.copyfile(origen, WRITABLE_COOKIES_PATH)
         return WRITABLE_COOKIES_PATH
     except Exception:
         return origen
+
+
+def _es_video_id_valido(video_id):
+    return bool(video_id and VIDEO_ID_RE.match(video_id))
+
+
+def _es_error_permanente(msg):
+    texto = (msg or "").lower()
+    patrones = (
+        "video unavailable",
+        "this video is unavailable",
+        "private video",
+        "has been removed",
+        "account associated with this video has been terminated",
+        "not available in your country",
+        "copyright",
+        "members-only",
+        "join this channel",
+        "sign in to confirm your age",
+    )
+    return any(p in texto for p in patrones)
 
 
 def _es_hls(fmt_o_url):
@@ -75,7 +129,6 @@ def _seleccionar_mejor_formato(info):
         except Exception:
             abr_int = 0
 
-        # Prioridad máxima a SOLO AUDIO (vcodec == "none") para no descargar video 640x360
         if vcodec == "none":
             if format_id == "140":
                 puntaje = 3000
@@ -86,7 +139,6 @@ def _seleccionar_mejor_formato(info):
             else:
                 puntaje = 2300 + abr_int
         else:
-            # Formatos con video (como itag 18) quedan solo como último respaldo
             if format_id == "18":
                 puntaje = 900
             elif ext == "mp4":
@@ -125,17 +177,18 @@ def _intentar_extraccion(video_id, usar_cookies=True, clientes=None):
     cookie_file = obtener_ruta_cookies() if usar_cookies else None
 
     ydl_opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio/18/best",
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
         "cachedir": YTDLP_CACHE_DIR,
         "check_formats": False,
+        "skip_download": True,
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "geo_bypass": True,
         "youtube_include_dash_manifest": False,
-        "socket_timeout": 15,
-        "retries": 1,
-        "extractor_retries": 1,
+        "socket_timeout": 10,
+        "retries": 0,
+        "extractor_retries": 0,
     }
 
     if cookie_file:
@@ -144,7 +197,7 @@ def _intentar_extraccion(video_id, usar_cookies=True, clientes=None):
     if clientes:
         ydl_opts["extractor_args"] = {
             "youtube": {
-                "player_client": clientes
+                "player_client": clientes,
             }
         }
 
@@ -176,38 +229,33 @@ def _guardar_en_cache(video_id, data):
 def _ejecutar_estrategias_extraccion(video_id):
     errores = []
     hay_cookies = obtener_ruta_cookies() is not None
+    estrategias = []
 
     if hay_cookies:
-        # Intento 1: clientes rápidos con cookies (evita ejecución JS pesada en CPU gratuita)
-        try:
-            return _intentar_extraccion(
-                video_id,
-                usar_cookies=True,
-                clientes=["tv", "web_safari"]
-            )
-        except Exception as e1:
-            errores.append(f"cookies_tv_safari: {e1}")
+        # Primero la estrategia que ya está respondiendo HTTP 200 en tus logs
+        estrategias.append(("cookies_mweb_web", True, ["mweb", "web"]))
 
-    # Intento 2: clientes móviles sin cookies (directos y rápidos)
-    try:
-        return _intentar_extraccion(
-            video_id,
-            usar_cookies=False,
-            clientes=["android_vr", "ios"]
-        )
-    except Exception as e2:
-        errores.append(f"sin_cookies_movil: {e2}")
+    estrategias.append(("sin_cookies_movil", False, ["android_vr", "ios"]))
 
-    # Intento 3: respaldo web con cookies si los dos anteriores fallaron
     if hay_cookies:
+        estrategias.append(("cookies_tv_safari", True, ["tv", "web_safari"]))
+
+    for nombre, usar_cookies, clientes in estrategias:
+        t0 = time.time()
         try:
-            return _intentar_extraccion(
+            data = _intentar_extraccion(
                 video_id,
-                usar_cookies=True,
-                clientes=["mweb", "web"]
+                usar_cookies=usar_cookies,
+                clientes=clientes,
             )
-        except Exception as e3:
-            errores.append(f"cookies_web: {e3}")
+            logger.info("OK %s via %s en %.2fs", video_id, nombre, time.time() - t0)
+            return data
+        except Exception as e:
+            msg = str(e)
+            logger.warning("Fallo %s via %s en %.2fs: %s", video_id, nombre, time.time() - t0, msg)
+            if _es_error_permanente(msg):
+                raise VideoNoDisponibleError(msg)
+            errores.append(f"{nombre}: {msg}")
 
     raise RuntimeError(" | ".join(errores))
 
@@ -228,18 +276,19 @@ def extraer_info_stream(video_id, forzar_refresco=False):
             if cached and (ahora - cached["ts"]) < CACHE_TTL:
                 return cached
 
-        evento = IN_FLIGHT.get(video_id)
-        if evento is None:
-            evento = threading.Event()
-            IN_FLIGHT[video_id] = evento
+        vuelo = IN_FLIGHT.get(video_id)
+        if vuelo is None:
+            vuelo = _Vuelo()
+            IN_FLIGHT[video_id] = vuelo
             soy_extractor = True
 
     if not soy_extractor:
-        evento.wait(timeout=45)
-        with STATE_LOCK:
-            cached = URL_CACHE.get(video_id)
-            if cached:
-                return cached
+        if not vuelo.event.wait(timeout=65):
+            raise RuntimeError("Tiempo de espera agotado en extracción concurrente")
+        if vuelo.data is not None:
+            return vuelo.data
+        if vuelo.error is not None:
+            raise vuelo.error
         raise RuntimeError("La extracción concurrente no devolvió resultado")
 
     try:
@@ -247,38 +296,45 @@ def extraer_info_stream(video_id, forzar_refresco=False):
             data = _ejecutar_estrategias_extraccion(video_id)
             with STATE_LOCK:
                 _guardar_en_cache(video_id, data)
+            vuelo.data = data
             return data
+    except Exception as e:
+        vuelo.error = e
+        raise
     finally:
         with STATE_LOCK:
-            ev = IN_FLIGHT.pop(video_id, None)
-            if ev:
-                ev.set()
+            IN_FLIGHT.pop(video_id, None)
+        vuelo.event.set()
 
 
-@app.route("/")
+@app.route("/", methods=["GET", "HEAD"])
 def health():
     with STATE_LOCK:
         total_cache = len(URL_CACHE)
     return jsonify({
         "status": "ok",
         "cookies_activas": obtener_ruta_cookies() is not None,
-        "en_cache": total_cache
+        "en_cache": total_cache,
     })
 
 
 @app.route("/prepare")
 def prepare_audio():
     video_id = (request.args.get("videoId") or request.args.get("id") or "").strip()
-    if not video_id:
-        return jsonify({"error": "Falta videoId"}), 400
+    if not _es_video_id_valido(video_id):
+        return jsonify({"error": "videoId inválido"}), 400
 
     try:
         info = extraer_info_stream(video_id)
         return jsonify({
             "status": "ready",
             "videoId": video_id,
-            "hls": bool(info.get("is_hls"))
+            "hls": bool(info.get("is_hls")),
         })
+    except VideoNoDisponibleError as e:
+        with STATE_LOCK:
+            URL_CACHE.pop(video_id, None)
+        return jsonify({"error": str(e)}), 404
     except Exception as e:
         with STATE_LOCK:
             URL_CACHE.pop(video_id, None)
@@ -291,11 +347,15 @@ def prepare_audio():
 @app.route("/play", methods=["GET", "HEAD"])
 def stream_audio():
     video_id = (request.args.get("videoId") or request.args.get("id") or "").strip()
-    if not video_id:
-        return jsonify({"error": "Falta videoId"}), 400
+    if not _es_video_id_valido(video_id):
+        return jsonify({"error": "videoId inválido"}), 400
 
     try:
         info = extraer_info_stream(video_id)
+    except VideoNoDisponibleError as e:
+        with STATE_LOCK:
+            URL_CACHE.pop(video_id, None)
+        return jsonify({"error": str(e)}), 404
     except Exception as e:
         with STATE_LOCK:
             URL_CACHE.pop(video_id, None)
@@ -318,8 +378,9 @@ def stream_audio():
     if range_header:
         upstream_headers["Range"] = range_header
 
+    sess = _obtener_sesion_http()
     try:
-        r = requests.get(info["url"], headers=upstream_headers, stream=True, timeout=25)
+        r = sess.get(info["url"], headers=upstream_headers, stream=True, timeout=25)
         if r.status_code in (403, 410):
             r.close()
             info = extraer_info_stream(video_id, forzar_refresco=True)
@@ -330,7 +391,7 @@ def stream_audio():
             upstream_headers["Accept"] = "*/*"
             if range_header:
                 upstream_headers["Range"] = range_header
-            r = requests.get(info["url"], headers=upstream_headers, stream=True, timeout=25)
+            r = sess.get(info["url"], headers=upstream_headers, stream=True, timeout=25)
 
         resp_headers = {
             "Content-Type": r.headers.get("Content-Type", "audio/mp4"),
