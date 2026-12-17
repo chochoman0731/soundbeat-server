@@ -176,6 +176,11 @@ def _intentar_extraccion(video_id, usar_cookies=True, clientes=None):
     youtube_url = f"https://www.youtube.com/watch?v={video_id}"
     cookie_file = obtener_ruta_cookies() if usar_cookies else None
 
+    try:
+        os.makedirs(YTDLP_CACHE_DIR, exist_ok=True)
+    except Exception:
+        pass
+
     ydl_opts = {
         "format": "bestaudio[ext=m4a]/bestaudio/best",
         "cachedir": YTDLP_CACHE_DIR,
@@ -232,7 +237,7 @@ def _ejecutar_estrategias_extraccion(video_id):
     estrategias = []
 
     if hay_cookies:
-        # Primero la estrategia que ya está respondiendo HTTP 200 en tus logs
+        # Primero la estrategia que ya logra HTTP 200 en tus logs de Render
         estrategias.append(("cookies_mweb_web", True, ["mweb", "web"]))
 
     estrategias.append(("sin_cookies_movil", False, ["android_vr", "ios"]))
@@ -392,6 +397,11 @@ def stream_audio():
             if range_header:
                 upstream_headers["Range"] = range_header
             r = sess.get(info["url"], headers=upstream_headers, stream=True, timeout=25)
+
+        if r.status_code >= 400:
+            code = r.status_code
+            r.close()
+            return jsonify({"error": f"Origen devolvió HTTP {code}"}), 502
 
         resp_headers = {
             "Content-Type": r.headers.get("Content-Type", "audio/mp4"),
