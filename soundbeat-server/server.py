@@ -9,6 +9,7 @@ import time
 import requests
 import yt_dlp
 from flask import Flask, Response, jsonify, redirect, request
+from requests.adapters import HTTPAdapter
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,6 +27,7 @@ YTDLP_CACHE_DIR = "/tmp/yt-dlp-cache"
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
 STATE_LOCK = threading.Lock()
+COOKIES_LOCK = threading.Lock()
 EXTRACT_SEMAPHORE = threading.Semaphore(1)  # 1 extracción a la vez para proteger 512 MB RAM
 IN_FLIGHT = {}  # video_id -> _Vuelo
 _THREAD_LOCAL = threading.local()
@@ -46,11 +48,14 @@ def _obtener_sesion_http():
     sess = getattr(_THREAD_LOCAL, "session", None)
     if sess is None:
         sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
         _THREAD_LOCAL.session = sess
     return sess
 
 
-def obtener_ruta_cookies():
+def obtener_ruta_cookies(forzar_recopia=False):
     origen = None
     if os.path.exists("/etc/secrets/cookies.txt"):
         origen = "/etc/secrets/cookies.txt"
@@ -60,15 +65,16 @@ def obtener_ruta_cookies():
     if not origen:
         return None
 
-    try:
-        copiar = not os.path.exists(WRITABLE_COOKIES_PATH)
-        if not copiar and os.path.getmtime(origen) > os.path.getmtime(WRITABLE_COOKIES_PATH):
-            copiar = True
-        if copiar:
-            shutil.copyfile(origen, WRITABLE_COOKIES_PATH)
-        return WRITABLE_COOKIES_PATH
-    except Exception:
-        return origen
+    with COOKIES_LOCK:
+        try:
+            copiar = forzar_recopia or not os.path.exists(WRITABLE_COOKIES_PATH)
+            if not copiar and os.path.getmtime(origen) > os.path.getmtime(WRITABLE_COOKIES_PATH):
+                copiar = True
+            if copiar:
+                shutil.copyfile(origen, WRITABLE_COOKIES_PATH)
+            return WRITABLE_COOKIES_PATH
+        except Exception:
+            return origen
 
 
 def _es_video_id_valido(video_id):
@@ -114,6 +120,10 @@ def _seleccionar_mejor_formato(info):
     for fmt in formatos:
         url = (fmt.get("url") or "").strip()
         if not url.startswith("http"):
+            continue
+
+        proto = (fmt.get("protocol") or "").lower()
+        if "mhtml" in proto or "dash" in proto:
             continue
 
         acodec = (fmt.get("acodec") or "none").lower()
@@ -172,9 +182,19 @@ def _seleccionar_mejor_formato(info):
     return None, {}, False
 
 
-def _intentar_extraccion(video_id, usar_cookies=True, clientes=None):
+def _intentar_extraccion(
+    video_id,
+    usar_cookies=True,
+    clientes=None,
+    omitir_manifiestos=True,
+    forzar_recopia_cookies=False,
+):
     youtube_url = f"https://www.youtube.com/watch?v={video_id}"
-    cookie_file = obtener_ruta_cookies() if usar_cookies else None
+    cookie_file = (
+        obtener_ruta_cookies(forzar_recopia=forzar_recopia_cookies)
+        if usar_cookies
+        else None
+    )
 
     try:
         os.makedirs(YTDLP_CACHE_DIR, exist_ok=True)
@@ -190,7 +210,8 @@ def _intentar_extraccion(video_id, usar_cookies=True, clientes=None):
         "no_warnings": True,
         "noplaylist": True,
         "geo_bypass": True,
-        "youtube_include_dash_manifest": False,
+        "no_color": True,
+        "noprogress": True,
         "socket_timeout": 10,
         "retries": 0,
         "extractor_retries": 0,
@@ -199,12 +220,13 @@ def _intentar_extraccion(video_id, usar_cookies=True, clientes=None):
     if cookie_file:
         ydl_opts["cookiefile"] = cookie_file
 
+    yt_args = {}
     if clientes:
-        ydl_opts["extractor_args"] = {
-            "youtube": {
-                "player_client": clientes,
-            }
-        }
+        yt_args["player_client"] = clientes
+    if omitir_manifiestos:
+        yt_args["skip"] = ["dash", "hls", "translated_subs"]
+    if yt_args:
+        ydl_opts["extractor_args"] = {"youtube": yt_args}
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -237,21 +259,24 @@ def _ejecutar_estrategias_extraccion(video_id):
     estrategias = []
 
     if hay_cookies:
-        # Primero la estrategia que ya logra HTTP 200 en tus logs de Render
-        estrategias.append(("cookies_mweb_web", True, ["mweb", "web"]))
+        # Un solo cliente por intento: evita que yt-dlp consulte y ejecute JS dos veces
+        estrategias.append(("cookies_mweb", True, ["mweb"], True, False))
+        estrategias.append(("cookies_web", True, ["web"], True, True))
 
-    estrategias.append(("sin_cookies_movil", False, ["android_vr", "ios"]))
+    estrategias.append(("sin_cookies_movil", False, ["android_vr", "ios"], True, False))
 
     if hay_cookies:
-        estrategias.append(("cookies_tv_safari", True, ["tv", "web_safari"]))
+        estrategias.append(("cookies_tv_safari", True, ["tv", "web_safari"], False, False))
 
-    for nombre, usar_cookies, clientes in estrategias:
+    for nombre, usar_cookies, clientes, omitir_manifiestos, recopiar_cookies in estrategias:
         t0 = time.time()
         try:
             data = _intentar_extraccion(
                 video_id,
                 usar_cookies=usar_cookies,
                 clientes=clientes,
+                omitir_manifiestos=omitir_manifiestos,
+                forzar_recopia_cookies=recopiar_cookies,
             )
             logger.info("OK %s via %s en %.2fs", video_id, nombre, time.time() - t0)
             return data
@@ -265,7 +290,7 @@ def _ejecutar_estrategias_extraccion(video_id):
     raise RuntimeError(" | ".join(errores))
 
 
-def extraer_info_stream(video_id, forzar_refresco=False):
+def extraer_info_stream(video_id, forzar_refresco=False, prioridad_baja=False):
     ahora = time.time()
     if not forzar_refresco:
         with STATE_LOCK:
@@ -288,6 +313,8 @@ def extraer_info_stream(video_id, forzar_refresco=False):
             soy_extractor = True
 
     if not soy_extractor:
+        if prioridad_baja:
+            return None
         if not vuelo.event.wait(timeout=65):
             raise RuntimeError("Tiempo de espera agotado en extracción concurrente")
         if vuelo.data is not None:
@@ -296,17 +323,28 @@ def extraer_info_stream(video_id, forzar_refresco=False):
             raise vuelo.error
         raise RuntimeError("La extracción concurrente no devolvió resultado")
 
+    adquirido = False
     try:
-        with EXTRACT_SEMAPHORE:
-            data = _ejecutar_estrategias_extraccion(video_id)
-            with STATE_LOCK:
-                _guardar_en_cache(video_id, data)
-            vuelo.data = data
-            return data
+        # Si es precarga en segundo plano y ya hay una extracción activa, no bloquear la cola
+        if prioridad_baja:
+            adquirido = EXTRACT_SEMAPHORE.acquire(blocking=False)
+            if not adquirido:
+                return None
+        else:
+            EXTRACT_SEMAPHORE.acquire()
+            adquirido = True
+
+        data = _ejecutar_estrategias_extraccion(video_id)
+        with STATE_LOCK:
+            _guardar_en_cache(video_id, data)
+        vuelo.data = data
+        return data
     except Exception as e:
         vuelo.error = e
         raise
     finally:
+        if adquirido:
+            EXTRACT_SEMAPHORE.release()
         with STATE_LOCK:
             IN_FLIGHT.pop(video_id, None)
         vuelo.event.set()
@@ -329,8 +367,12 @@ def prepare_audio():
     if not _es_video_id_valido(video_id):
         return jsonify({"error": "videoId inválido"}), 400
 
+    prioridad_baja = (request.args.get("priority") or "").strip().lower() == "low"
+
     try:
-        info = extraer_info_stream(video_id)
+        info = extraer_info_stream(video_id, prioridad_baja=prioridad_baja)
+        if info is None:
+            return jsonify({"status": "busy", "videoId": video_id}), 202
         return jsonify({
             "status": "ready",
             "videoId": video_id,
@@ -375,37 +417,38 @@ def stream_audio():
             "Accept-Ranges": "bytes",
         })
 
-    upstream_headers = dict(info.get("headers") or {})
-    upstream_headers.setdefault("User-Agent", "Mozilla/5.0")
-    upstream_headers["Accept"] = "*/*"
-
-    range_header = request.headers.get("Range")
-    if range_header:
-        upstream_headers["Range"] = range_header
+    def _construir_headers(info_actual):
+        h = dict(info_actual.get("headers") or {})
+        h.setdefault("User-Agent", "Mozilla/5.0")
+        h["Accept"] = "*/*"
+        h["Accept-Encoding"] = "identity"
+        range_header = request.headers.get("Range")
+        if range_header:
+            h["Range"] = range_header
+        return h
 
     sess = _obtener_sesion_http()
     try:
-        r = sess.get(info["url"], headers=upstream_headers, stream=True, timeout=25)
-        if r.status_code in (403, 410):
+        r = sess.get(info["url"], headers=_construir_headers(info), stream=True, timeout=(10, 30))
+        if r.status_code in (403, 404, 410):
+            logger.warning("Upstream HTTP %s para %s, refrescando URL...", r.status_code, video_id)
             r.close()
             info = extraer_info_stream(video_id, forzar_refresco=True)
             if info.get("is_hls"):
                 return redirect(info["url"], code=302)
-            upstream_headers = dict(info.get("headers") or {})
-            upstream_headers.setdefault("User-Agent", "Mozilla/5.0")
-            upstream_headers["Accept"] = "*/*"
-            if range_header:
-                upstream_headers["Range"] = range_header
-            r = sess.get(info["url"], headers=upstream_headers, stream=True, timeout=25)
+            r = sess.get(info["url"], headers=_construir_headers(info), stream=True, timeout=(10, 30))
 
         if r.status_code >= 400:
             code = r.status_code
             r.close()
+            logger.warning("Origen devolvió HTTP %s para %s", code, video_id)
             return jsonify({"error": f"Origen devolvió HTTP {code}"}), 502
 
         resp_headers = {
             "Content-Type": r.headers.get("Content-Type", "audio/mp4"),
             "Accept-Ranges": "bytes",
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
         }
         if "Content-Length" in r.headers:
             resp_headers["Content-Length"] = r.headers["Content-Length"]
@@ -422,6 +465,7 @@ def stream_audio():
 
         return Response(generar(), status=r.status_code, headers=resp_headers)
     except Exception as e:
+        logger.warning("Fallo retransmitiendo %s: %s", video_id, e)
         return jsonify({"error": f"Fallo retransmitiendo audio: {e}"}), 502
 
 
