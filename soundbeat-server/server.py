@@ -22,14 +22,19 @@ app = Flask(__name__)
 URL_CACHE = {}
 CACHE_TTL = 7200  # 2 horas
 MAX_CACHE_ITEMS = 120
+MAX_CLIENTES_TRACKED = 500
 WRITABLE_COOKIES_PATH = "/tmp/cookies.txt"
 YTDLP_CACHE_DIR = "/tmp/yt-dlp-cache"
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
 STATE_LOCK = threading.Lock()
+QUEUE_COND = threading.Condition(STATE_LOCK)
 COOKIES_LOCK = threading.Lock()
-EXTRACT_SEMAPHORE = threading.Semaphore(1)  # 1 extracción a la vez para proteger 512 MB RAM
-IN_FLIGHT = {}  # video_id -> _Vuelo
+
+EXTRACTOR_OCUPADO = False  # 1 extracción a la vez para proteger 512 MB RAM
+COLA_ESPERA = []           # lista ordenada de _Vuelo en espera (prioridad normal)
+IN_FLIGHT = {}             # video_id -> _Vuelo
+CLIENT_LATEST_VIDEO = {}   # client_key -> último video_id solicitado con prioridad normal
 _THREAD_LOCAL = threading.local()
 
 
@@ -37,11 +42,19 @@ class VideoNoDisponibleError(RuntimeError):
     pass
 
 
+class ExtraccionCanceladaError(RuntimeError):
+    pass
+
+
 class _Vuelo:
-    def __init__(self):
+    def __init__(self, video_id, prioridad_baja=False):
+        self.video_id = video_id
+        self.prioridad_baja = prioridad_baja
         self.event = threading.Event()
         self.data = None
         self.error = None
+        self.cancelado = False
+        self.clientes = set()
 
 
 def _obtener_sesion_http():
@@ -53,6 +66,56 @@ def _obtener_sesion_http():
         sess.mount("http://", adapter)
         _THREAD_LOCAL.session = sess
     return sess
+
+
+def _obtener_clave_cliente():
+    cid = (request.args.get("clientId") or "").strip()
+    if cid:
+        return f"cid:{cid[:64]}"
+    xff = (request.headers.get("X-Forwarded-For") or "").strip()
+    if xff:
+        ip = xff.split(",")[0].strip()
+        if ip:
+            return f"ip:{ip}"
+    ip = (request.remote_addr or "").strip()
+    return f"ip:{ip}" if ip else "anon"
+
+
+def _registrar_cliente_activo_locked(client_key, video_id):
+    CLIENT_LATEST_VIDEO.pop(client_key, None)
+    CLIENT_LATEST_VIDEO[client_key] = video_id
+    if len(CLIENT_LATEST_VIDEO) > MAX_CLIENTES_TRACKED:
+        activos = set()
+        for v in IN_FLIGHT.values():
+            activos.update(v.clientes)
+        for viejo in list(CLIENT_LATEST_VIDEO.keys()):
+            if viejo not in activos:
+                CLIENT_LATEST_VIDEO.pop(viejo, None)
+                if len(CLIENT_LATEST_VIDEO) <= MAX_CLIENTES_TRACKED:
+                    break
+
+
+def _hay_normales_activos_en_cola_locked():
+    for item in COLA_ESPERA:
+        if _vuelo_sigue_activo_locked(item):
+            return True
+    return False
+
+
+def _vuelo_sigue_activo_locked(vuelo):
+    if vuelo.prioridad_baja and not vuelo.clientes:
+        return not _hay_normales_activos_en_cola_locked()
+    for ck in vuelo.clientes:
+        if CLIENT_LATEST_VIDEO.get(ck) == vuelo.video_id:
+            return True
+    return False
+
+
+def _es_primero_activo_en_cola_locked(vuelo):
+    for item in COLA_ESPERA:
+        if _vuelo_sigue_activo_locked(item):
+            return item is vuelo
+    return False
 
 
 def obtener_ruta_cookies(forzar_recopia=False):
@@ -253,7 +316,7 @@ def _guardar_en_cache(video_id, data):
     URL_CACHE[video_id] = data
 
 
-def _ejecutar_estrategias_extraccion(video_id):
+def _ejecutar_estrategias_extraccion(video_id, debe_cancelar=None):
     errores = []
     hay_cookies = obtener_ruta_cookies() is not None
     estrategias = []
@@ -269,6 +332,10 @@ def _ejecutar_estrategias_extraccion(video_id):
         estrategias.append(("cookies_tv_safari", True, ["tv", "web_safari"], False, False))
 
     for nombre, usar_cookies, clientes, omitir_manifiestos, recopiar_cookies in estrategias:
+        if debe_cancelar and debe_cancelar():
+            logger.info("Extracción cancelada antes de %s para %s (canción reemplazada)", nombre, video_id)
+            raise ExtraccionCanceladaError("Extracción cancelada por nueva solicitud")
+
         t0 = time.time()
         try:
             data = _intentar_extraccion(
@@ -290,32 +357,49 @@ def _ejecutar_estrategias_extraccion(video_id):
     raise RuntimeError(" | ".join(errores))
 
 
-def extraer_info_stream(video_id, forzar_refresco=False, prioridad_baja=False):
-    ahora = time.time()
-    if not forzar_refresco:
-        with STATE_LOCK:
-            cached = URL_CACHE.get(video_id)
-            if cached and (ahora - cached["ts"]) < CACHE_TTL:
-                return cached
+def extraer_info_stream(video_id, forzar_refresco=False, prioridad_baja=False, client_key="anon"):
+    global EXTRACTOR_OCUPADO
 
     soy_extractor = False
-    with STATE_LOCK:
+    adquirido = False
+
+    with QUEUE_COND:
         ahora = time.time()
+
+        if not prioridad_baja:
+            _registrar_cliente_activo_locked(client_key, video_id)
+            QUEUE_COND.notify_all()
+
         if not forzar_refresco:
             cached = URL_CACHE.get(video_id)
             if cached and (ahora - cached["ts"]) < CACHE_TTL:
                 return cached
 
         vuelo = IN_FLIGHT.get(video_id)
-        if vuelo is None:
-            vuelo = _Vuelo()
-            IN_FLIGHT[video_id] = vuelo
-            soy_extractor = True
+        if vuelo is not None:
+            if not prioridad_baja:
+                vuelo.prioridad_baja = False
+                vuelo.clientes.add(client_key)
+                QUEUE_COND.notify_all()
+        else:
+            if prioridad_baja:
+                if EXTRACTOR_OCUPADO or _hay_normales_activos_en_cola_locked():
+                    return None
+                vuelo = _Vuelo(video_id, prioridad_baja=True)
+                IN_FLIGHT[video_id] = vuelo
+                EXTRACTOR_OCUPADO = True
+                adquirido = True
+                soy_extractor = True
+            else:
+                vuelo = _Vuelo(video_id, prioridad_baja=False)
+                vuelo.clientes.add(client_key)
+                IN_FLIGHT[video_id] = vuelo
+                soy_extractor = True
 
     if not soy_extractor:
         if prioridad_baja:
             return None
-        if not vuelo.event.wait(timeout=65):
+        if not vuelo.event.wait(timeout=75):
             raise RuntimeError("Tiempo de espera agotado en extracción concurrente")
         if vuelo.data is not None:
             return vuelo.data
@@ -323,18 +407,37 @@ def extraer_info_stream(video_id, forzar_refresco=False, prioridad_baja=False):
             raise vuelo.error
         raise RuntimeError("La extracción concurrente no devolvió resultado")
 
-    adquirido = False
     try:
-        # Si es precarga en segundo plano y ya hay una extracción activa, no bloquear la cola
-        if prioridad_baja:
-            adquirido = EXTRACT_SEMAPHORE.acquire(blocking=False)
-            if not adquirido:
-                return None
-        else:
-            EXTRACT_SEMAPHORE.acquire()
-            adquirido = True
+        if not adquirido:
+            deadline = time.time() + 75.0
+            with QUEUE_COND:
+                COLA_ESPERA.append(vuelo)
+                QUEUE_COND.notify_all()
+                try:
+                    while True:
+                        if not _vuelo_sigue_activo_locked(vuelo):
+                            vuelo.cancelado = True
+                            logger.info("Descartado de cola %s (usuario cambió de canción)", video_id)
+                            raise ExtraccionCanceladaError("Usuario cambió de canción antes de extraer")
 
-        data = _ejecutar_estrategias_extraccion(video_id)
+                        if not EXTRACTOR_OCUPADO and _es_primero_activo_en_cola_locked(vuelo):
+                            EXTRACTOR_OCUPADO = True
+                            adquirido = True
+                            break
+
+                        restante = deadline - time.time()
+                        if restante <= 0:
+                            raise RuntimeError("Tiempo de espera agotado en cola de extracción")
+                        QUEUE_COND.wait(timeout=min(restante, 1.0))
+                finally:
+                    if vuelo in COLA_ESPERA:
+                        COLA_ESPERA.remove(vuelo)
+
+        def _debe_cancelar():
+            with STATE_LOCK:
+                return not _vuelo_sigue_activo_locked(vuelo)
+
+        data = _ejecutar_estrategias_extraccion(video_id, debe_cancelar=_debe_cancelar)
         with STATE_LOCK:
             _guardar_en_cache(video_id, data)
         vuelo.data = data
@@ -343,21 +446,25 @@ def extraer_info_stream(video_id, forzar_refresco=False, prioridad_baja=False):
         vuelo.error = e
         raise
     finally:
-        if adquirido:
-            EXTRACT_SEMAPHORE.release()
-        with STATE_LOCK:
-            IN_FLIGHT.pop(video_id, None)
-        vuelo.event.set()
+        with QUEUE_COND:
+            if adquirido:
+                EXTRACTOR_OCUPADO = False
+            if IN_FLIGHT.get(video_id) is vuelo:
+                IN_FLIGHT.pop(video_id, None)
+            vuelo.event.set()
+            QUEUE_COND.notify_all()
 
 
 @app.route("/", methods=["GET", "HEAD"])
 def health():
     with STATE_LOCK:
         total_cache = len(URL_CACHE)
+        en_cola = len(COLA_ESPERA)
     return jsonify({
         "status": "ok",
         "cookies_activas": obtener_ruta_cookies() is not None,
         "en_cache": total_cache,
+        "en_cola": en_cola,
     })
 
 
@@ -368,9 +475,14 @@ def prepare_audio():
         return jsonify({"error": "videoId inválido"}), 400
 
     prioridad_baja = (request.args.get("priority") or "").strip().lower() == "low"
+    client_key = _obtener_clave_cliente()
 
     try:
-        info = extraer_info_stream(video_id, prioridad_baja=prioridad_baja)
+        info = extraer_info_stream(
+            video_id,
+            prioridad_baja=prioridad_baja,
+            client_key=client_key,
+        )
         if info is None:
             return jsonify({"status": "busy", "videoId": video_id}), 202
         return jsonify({
@@ -378,6 +490,8 @@ def prepare_audio():
             "videoId": video_id,
             "hls": bool(info.get("is_hls")),
         })
+    except ExtraccionCanceladaError:
+        return jsonify({"status": "cancelled", "videoId": video_id}), 202
     except VideoNoDisponibleError as e:
         with STATE_LOCK:
             URL_CACHE.pop(video_id, None)
@@ -397,8 +511,12 @@ def stream_audio():
     if not _es_video_id_valido(video_id):
         return jsonify({"error": "videoId inválido"}), 400
 
+    client_key = _obtener_clave_cliente()
+
     try:
-        info = extraer_info_stream(video_id)
+        info = extraer_info_stream(video_id, client_key=client_key)
+    except ExtraccionCanceladaError:
+        return jsonify({"status": "cancelled", "videoId": video_id}), 409
     except VideoNoDisponibleError as e:
         with STATE_LOCK:
             URL_CACHE.pop(video_id, None)
@@ -433,7 +551,7 @@ def stream_audio():
         if r.status_code in (403, 404, 410):
             logger.warning("Upstream HTTP %s para %s, refrescando URL...", r.status_code, video_id)
             r.close()
-            info = extraer_info_stream(video_id, forzar_refresco=True)
+            info = extraer_info_stream(video_id, forzar_refresco=True, client_key=client_key)
             if info.get("is_hls"):
                 return redirect(info["url"], code=302)
             r = sess.get(info["url"], headers=_construir_headers(info), stream=True, timeout=(10, 30))
@@ -464,6 +582,8 @@ def stream_audio():
                 r.close()
 
         return Response(generar(), status=r.status_code, headers=resp_headers)
+    except ExtraccionCanceladaError:
+        return jsonify({"status": "cancelled", "videoId": video_id}), 409
     except Exception as e:
         logger.warning("Fallo retransmitiendo %s: %s", video_id, e)
         return jsonify({"error": f"Fallo retransmitiendo audio: {e}"}), 502
